@@ -8,6 +8,10 @@
 - USDA Ag Data Commons DOI: `10.15482/USDA.ADC/25988122.v1`
 - License: CC BY 4.0
 
+## Isolate metadata
+
+`isolate_metadata_140.csv` contains isolate origin, collection site, and collection year. The FSP isolate assignments were transcribed from Table 2 of Prom et al. (2024). Site labels are standardized to short names; `Pioneer` denotes the Pioneer Seeds field in Georgia. The locations of JG-1 and JG-2 (Johnsongrass isolates from Corpus Christi, Texas) are from Methods section 2.2; their collection year was not reported and remains blank.
+
 ## Marker genotypes
 
 The analysis requires the publication supplement `C_sublineola_140_isolates_7398_source_markers.hmp.txt`. An optional exact-recovery check uses `C_sublineola_140_isolates_400_low_missing_validation.hmp.txt`.
