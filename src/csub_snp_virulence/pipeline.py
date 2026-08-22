@@ -17,7 +17,7 @@ import pandas as pd
 from scipy import stats
 
 from .distance import pairwise_ibs_distance, pcoa, upper_triangle, virulence_hamming_distance
-from .io import HapMapData, read_hapmap, read_validation_panel_400, read_isolate_metadata, read_virulence
+from .io import HapMapData, read_hapmap, read_validation_panel, read_isolate_metadata, read_virulence
 from .panel_design import (
     augment_panel_farthest_first,
     optimize_farthest_first_panel,
@@ -40,11 +40,14 @@ from .statistics import (
 )
 
 LOGGER = logging.getLogger("csub_snp_virulence")
-MARKER_SET_ORDER = ["reconstructed_1244", "literal_lt10pct_1135", "low_missing_400"]
+PRIMARY_MARKER_SET = "literal_lt10pct_1135"
+REPORTED_COUNT_MARKER_SET = "reported_count_1244"
+VALIDATION_MARKER_SET = "low_missing_400"
+MARKER_SET_ORDER = [PRIMARY_MARKER_SET, REPORTED_COUNT_MARKER_SET, VALIDATION_MARKER_SET]
 MARKER_SET_LABELS = {
-    "reconstructed_1244": "Reconstructed 1,244-marker panel",
-    "literal_lt10pct_1135": "Literal <10% missing",
-    "low_missing_400": "Low-missingness 400-marker panel",
+    PRIMARY_MARKER_SET: "Primary literal-filter 1,135-marker panel",
+    REPORTED_COUNT_MARKER_SET: "Reported-count 1,244-marker sensitivity panel",
+    VALIDATION_MARKER_SET: "Low-missingness 400-marker validation panel",
 }
 FILTER_THRESHOLDS = [0, 1, 2, 3, 4, 5, 7, 10, 13, 14, 15, 20, 25, 30, 40, 50, 60, 70]
 PANEL_METRIC_NAMES = [
@@ -81,26 +84,77 @@ def _write_matrix(path: Path, matrix: np.ndarray, labels: list[str]) -> None:
     pd.DataFrame(matrix, index=labels, columns=labels).to_csv(path, index_label="isolate_id")
 
 
-def _marker_masks(hapmap: HapMapData) -> dict[str, np.ndarray]:
-    maf_ok = np.isfinite(hapmap.maf) & (hapmap.maf >= 0.05)
+def _candidate_isolate_table(
+    metadata: pd.DataFrame,
+    sample_ids: list[str],
+    selected_indices: np.ndarray,
+    marker_distance: np.ndarray,
+) -> pd.DataFrame:
+    """Build coverage- and replication-oriented candidate metrics.
+
+    Coverage metrics use the nearest phenotyped isolate across the complete
+    selected panel. Replication metrics use the nearest phenotyped isolate
+    from the same geographic origin. Keeping the two distances separate
+    prevents a cross-origin neighbour from being presented as a within-origin
+    replication candidate.
+    """
+    selected_indices = np.asarray(selected_indices, dtype=int)
+    unselected = np.setdiff1d(np.arange(len(sample_ids)), selected_indices)
+    selected_origins = metadata.iloc[selected_indices]["origin"].astype(str).to_numpy()
+    selected_ids = np.asarray([sample_ids[int(index)] for index in selected_indices], dtype=object)
+
+    rows: list[dict[str, Any]] = []
+    for global_index in unselected:
+        row = metadata.iloc[int(global_index)].to_dict()
+        origin = str(row.get("origin", ""))
+        distances = marker_distance[int(global_index), selected_indices]
+
+        nearest_any_local = int(np.argmin(distances))
+        row["nearest_any_phenotyped_isolate"] = str(selected_ids[nearest_any_local])
+        row["nearest_any_panel_distance"] = float(distances[nearest_any_local])
+
+        same_origin_local = np.flatnonzero(selected_origins == origin)
+        if len(same_origin_local):
+            nearest_within_local = int(same_origin_local[np.argmin(distances[same_origin_local])])
+            row["nearest_within_origin_phenotyped_isolate"] = str(selected_ids[nearest_within_local])
+            row["nearest_within_origin_distance"] = float(distances[nearest_within_local])
+        else:
+            row["nearest_within_origin_phenotyped_isolate"] = None
+            row["nearest_within_origin_distance"] = np.nan
+        rows.append(row)
+
+    table = pd.DataFrame(rows)
+    table["coverage_priority_rank"] = (
+        table["nearest_any_panel_distance"].rank(method="min", ascending=False).astype(int)
+    )
+    table["replication_priority_within_origin"] = (
+        table.groupby("origin")["nearest_within_origin_distance"]
+        .rank(method="first", ascending=True)
+        .astype("Int64")
+    )
+    eligible = table["origin"].isin(["GA", "NC", "PR", "TX"])
+    table["eligible_for_sorghum_panel_design"] = eligible
+    table["origin_balanced_replication_shortlist"] = (
+        eligible & table["replication_priority_within_origin"].le(3).fillna(False)
+    )
+    return table
+
+
+def _marker_masks(hapmap: HapMapData, validate_expected: bool = True) -> dict[str, np.ndarray]:
+    maf_ok = np.isfinite(hapmap.maf) & (hapmap.maf > 0.05)
     masks = {
-        "reconstructed_1244": maf_ok & (hapmap.calculated_missing <= 15),
-        "literal_lt10pct_1135": maf_ok & ((hapmap.calculated_missing / len(hapmap.sample_ids)) < 0.10),
-        "low_missing_400": maf_ok & (hapmap.calculated_missing <= 2),
+        REPORTED_COUNT_MARKER_SET: maf_ok & (hapmap.calculated_missing <= 15),
+        PRIMARY_MARKER_SET: maf_ok & ((hapmap.calculated_missing / len(hapmap.sample_ids)) < 0.10),
+        VALIDATION_MARKER_SET: maf_ok & (hapmap.calculated_missing <= 2),
     }
-    expected = {
-        "reconstructed_1244": 1244,
-        "literal_lt10pct_1135": 1135,
-        "low_missing_400": 400,
-    }
+    expected = {REPORTED_COUNT_MARKER_SET: 1244, PRIMARY_MARKER_SET: 1135, VALIDATION_MARKER_SET: 400}
     observed = {key: int(value.sum()) for key, value in masks.items()}
-    if observed != expected:
+    if validate_expected and observed != expected:
         raise ValueError(
-            "The input does not reproduce the expected marker counts. "
+            "The input does not reproduce the expected marker-panel counts. "
             f"Expected {expected}; observed {observed}. Confirm that the correct HapMap file is being used."
         )
     return masks
-
 
 
 def _canonical_genotype_call(value: object) -> str:
@@ -110,70 +164,63 @@ def _canonical_genotype_call(value: object) -> str:
     return "".join(sorted(call))
 
 
-def _validate_marker_panel_400(
+def _validate_validation_panel(
     hapmap: HapMapData,
-    strict_mask: np.ndarray,
+    validation_mask: np.ndarray,
     validation_path: Path,
     output_dir: Path,
 ) -> dict[str, Any]:
-    records = read_validation_panel_400(validation_path)
-    if set(records) != set(hapmap.sample_ids):
+    panel = read_validation_panel(validation_path)
+    if set(panel.sample_ids) != set(hapmap.sample_ids):
         raise ValueError(
-            "Validation-panel isolate IDs do not match the HapMap samples. "
-            f"Missing={sorted(set(hapmap.sample_ids)-set(records))}; "
-            f"extra={sorted(set(records)-set(hapmap.sample_ids))}"
+            "Validation-panel isolate IDs do not match the source HapMap samples. "
+            f"Missing={sorted(set(hapmap.sample_ids)-set(panel.sample_ids))}; "
+            f"extra={sorted(set(panel.sample_ids)-set(hapmap.sample_ids))}"
         )
 
-    strict = hapmap.markers.loc[strict_mask].copy().reset_index(drop=False).rename(columns={"index": "source_row_index"})
-    source_signatures: list[tuple[str, ...]] = []
-    for _, row in strict.iterrows():
-        source_signatures.append(tuple(_canonical_genotype_call(row[sample]) for sample in hapmap.sample_ids))
+    source = hapmap.markers.loc[validation_mask].copy().reset_index(drop=False).rename(columns={"index": "source_row_index"})
+    source_signatures = [tuple(_canonical_genotype_call(row[sample]) for sample in hapmap.sample_ids) for _, row in source.iterrows()]
+    panel_sample_order = [panel.sample_ids.index(sample) for sample in hapmap.sample_ids]
+    panel_calls = panel.markers[panel.sample_ids].to_numpy(dtype=object)[:, panel_sample_order]
+    panel_signatures = [tuple(_canonical_genotype_call(value) for value in row) for row in panel_calls]
 
-    validation_matrix = np.array([records[sample] for sample in hapmap.sample_ids], dtype=object)
-    validation_signatures = [
-        tuple(_canonical_genotype_call(value) for value in validation_matrix[:, column])
-        for column in range(validation_matrix.shape[1])
-    ]
-
-    exact_multiset_match = Counter(source_signatures) == Counter(validation_signatures)
+    exact_multiset_match = Counter(source_signatures) == Counter(panel_signatures)
     pools: dict[tuple[str, ...], deque[int]] = defaultdict(deque)
     for source_index, signature in enumerate(source_signatures):
         pools[signature].append(source_index)
 
     mapping_rows: list[dict[str, Any]] = []
     unmatched = 0
-    for validation_index, signature in enumerate(validation_signatures):
+    for validation_index, signature in enumerate(panel_signatures):
         if not pools[signature]:
             unmatched += 1
-            mapping_rows.append({"validation_column_1based": validation_index + 1, "matched": False})
+            mapping_rows.append({"validation_marker_1based": validation_index + 1, "matched": False})
             continue
         source_index = pools[signature].popleft()
-        row = strict.iloc[source_index]
-        mapping_rows.append(
-            {
-                "validation_column_1based": validation_index + 1,
-                "matched": True,
-                "hapmap_source_row_0based": int(row["source_row_index"]),
-                "marker_id": row["rs"],
-                "scaffold": row["chrom"],
-                "position": int(row["pos"]),
-                "alleles": row["alleles"],
-                "missing_calls": int(row["calculated_missing_calls"]),
-                "maf": float(row["calculated_maf"]),
-            }
-        )
-    mapping = pd.DataFrame(mapping_rows)
-    mapping.to_csv(output_dir / "tables" / "validation_panel_400_exact_mapping.csv", index=False)
-
+        source_row = source.iloc[source_index]
+        panel_row = panel.markers.iloc[validation_index]
+        mapping_rows.append({
+            "validation_marker_1based": validation_index + 1,
+            "matched": True,
+            "validation_marker_id": panel_row["rs"],
+            "source_row_0based": int(source_row["source_row_index"]),
+            "source_marker_id": source_row["rs"],
+            "scaffold": source_row["chrom"],
+            "position": int(source_row["pos"]),
+            "alleles": source_row["alleles"],
+            "missing_calls": int(source_row["calculated_missing_calls"]),
+            "maf": float(source_row["calculated_maf"]),
+        })
+    pd.DataFrame(mapping_rows).to_csv(output_dir / "tables" / "validation_panel_400_exact_mapping.csv", index=False)
     summary = {
         "validation_panel_file": str(validation_path.resolve()),
         "validation_panel_sha256": _sha256(validation_path),
-        "validation_panel_isolates": len(records),
-        "validation_panel_markers": validation_matrix.shape[1],
-        "strict_hapmap_markers": int(strict_mask.sum()),
+        "validation_panel_isolates": len(panel.sample_ids),
+        "validation_panel_markers": len(panel.markers),
+        "source_low_missing_markers": int(validation_mask.sum()),
         "exact_genotype_pattern_multiset_match": bool(exact_multiset_match),
-        "unmatched_validation_columns": int(unmatched),
-        "unique_validation_patterns": int(len(set(validation_signatures))),
+        "unmatched_validation_markers": int(unmatched),
+        "unique_validation_patterns": int(len(set(panel_signatures))),
     }
     pd.DataFrame([summary]).to_csv(output_dir / "tables" / "validation_panel_400_summary.csv", index=False)
     if not exact_multiset_match or unmatched:
@@ -183,7 +230,7 @@ def _validate_marker_panel_400(
 
 def _software_versions() -> pd.DataFrame:
     rows = [
-        {"component": "pipeline", "version": "1.0.0"},
+        {"component": "pipeline", "version": "1.1.0"},
         {"component": "Python", "version": platform.python_version()},
         {"component": "operating_system", "version": platform.platform()},
     ]
@@ -230,7 +277,7 @@ def _distance_pairs_all(sample_ids: list[str], distances: dict[str, np.ndarray])
     for i, j in zip(*np.triu_indices(len(sample_ids), 1), strict=True):
         row: dict[str, Any] = {"isolate_1": sample_ids[i], "isolate_2": sample_ids[j]}
         for marker_set, matrix in distances.items():
-            short = {"reconstructed_1244": "1244", "literal_lt10pct_1135": "1135", "low_missing_400": "400"}[marker_set]
+            short = {REPORTED_COUNT_MARKER_SET: "1244", PRIMARY_MARKER_SET: "1135", VALIDATION_MARKER_SET: "400"}[marker_set]
             row[f"marker_distance_{short}"] = float(matrix[i, j])
         rows.append(row)
     return pd.DataFrame(rows)
@@ -257,7 +304,7 @@ def _distance_pairs_selected(
             "virulence_distance": float(virulence_distance[i, j]),
         }
         for marker_set, matrix in marker_distances.items():
-            short = {"reconstructed_1244": "1244", "literal_lt10pct_1135": "1135", "low_missing_400": "400"}[marker_set]
+            short = {REPORTED_COUNT_MARKER_SET: "1244", PRIMARY_MARKER_SET: "1135", VALIDATION_MARKER_SET: "400"}[marker_set]
             row[f"marker_distance_{short}"] = float(matrix[i, j])
         rows.append(row)
     return pd.DataFrame(rows)
@@ -303,8 +350,8 @@ def run_pipeline(
     masks = _marker_masks(hapmap)
     validation_summary = None
     if validation_panel_path is not None:
-        validation_summary = _validate_marker_panel_400(
-            hapmap, masks["low_missing_400"], Path(validation_panel_path), output_dir
+        validation_summary = _validate_validation_panel(
+            hapmap, masks[VALIDATION_MARKER_SET], Path(validation_panel_path), output_dir
         )
     _software_versions().to_csv(output_dir / "tables" / "software_versions.csv", index=False)
 
@@ -352,10 +399,10 @@ def run_pipeline(
     marker_sets_table = pd.DataFrame(marker_set_rows)
     marker_sets_table.to_csv(output_dir / "tables" / "marker_set_summary.csv", index=False)
 
-    marker_metadata = hapmap.markers.loc[masks["reconstructed_1244"], [
+    marker_metadata = hapmap.markers.loc[masks[PRIMARY_MARKER_SET], [
         "rs", "alleles", "chrom", "pos", "No. of NN", "calculated_missing_calls", "missing_fraction", "calculated_maf"
     ]].copy()
-    marker_metadata.to_csv(output_dir / "tables" / "marker_metadata_reconstructed_1244.csv", index=False)
+    marker_metadata.to_csv(output_dir / "tables" / "marker_metadata_primary_1135.csv", index=False)
 
     # Global and origin-stratified marker–virulence tests.
     concordance_rows: list[dict[str, Any]] = []
@@ -414,7 +461,7 @@ def run_pipeline(
     pathotype_table.to_csv(output_dir / "tables" / "pathotype_separation_tests.csv", index=False)
 
     stratified = matrix_correlation_permutation(
-        marker_distances_selected["reconstructed_1244"],
+        marker_distances_selected[PRIMARY_MARKER_SET],
         virulence_distance,
         reps=permutation_reps,
         seed=seed + 11,
@@ -423,7 +470,7 @@ def run_pipeline(
     pd.DataFrame([
         {
             "analysis": "origin_stratified",
-            "marker_set": "reconstructed_1244",
+            "marker_set": PRIMARY_MARKER_SET,
             "pearson_r": stratified.pearson_r,
             "pearson_p": stratified.pearson_p,
             "spearman_rho": stratified.spearman_rho,
@@ -454,30 +501,49 @@ def run_pipeline(
     mgc_table = pd.DataFrame(mgc_rows)
     mgc_table.to_csv(output_dir / "tables" / "multiscale_graph_correlation.csv", index=False)
 
-    # Geographic structure of marker and virulence distances. PERMANOVA is
-    # accompanied by PERMDISP and a direct within- versus between-origin
-    # distance contrast so that centroid separation is not conflated with
-    # unequal multivariate dispersion.
+    # Geographic structure. The full panel is accompanied by a sensitivity
+    # analysis excluding the two North Carolina isolates.
+    origin_group_counts = (
+        pd.Series(selected_origins, name="origin")
+        .value_counts()
+        .rename_axis("origin")
+        .reset_index(name="isolate_count")
+        .sort_values("origin")
+    )
+    origin_group_counts.to_csv(output_dir / "tables" / "origin_group_counts.csv", index=False)
     origin_structure_rows: list[dict[str, Any]] = []
     origin_dispersion_rows: list[dict[str, Any]] = []
-    for offset, (distance_type, matrix) in enumerate([
-        ("marker_1244", marker_distances_selected["reconstructed_1244"]),
-        ("virulence", virulence_distance),
-    ]):
-        permanova_result, permanova_null = permanova_summary(
-            matrix, selected_origins, reps=permutation_reps, seed=seed + 401 + 10 * offset
-        )
-        permdisp_result, permdisp_null, centroid_distances = permdisp_summary(
-            matrix, selected_origins, reps=permutation_reps, seed=seed + 402 + 10 * offset
-        )
-        contrast_result, contrast_null = origin_distance_contrast_permutation(
-            matrix, selected_origins, reps=permutation_reps, seed=seed + 403 + 10 * offset
-        )
-        np.save(output_dir / "null_distributions" / f"origin_permanova_{distance_type}.npy", permanova_null)
-        np.save(output_dir / "null_distributions" / f"origin_permdisp_{distance_type}.npy", permdisp_null)
-        np.save(output_dir / "null_distributions" / f"origin_distance_contrast_{distance_type}.npy", contrast_null)
-        origin_structure_rows.append(
-            {
+    subsets = {
+        "all_30": np.arange(len(virulence.isolate_ids), dtype=int),
+        "exclude_NC_28": np.flatnonzero(selected_origins != "NC"),
+    }
+    distance_inputs = {
+        "marker_primary_1135": marker_distances_selected[PRIMARY_MARKER_SET],
+        "virulence": virulence_distance,
+    }
+    for subset_index, (subset_name, subset_indices) in enumerate(subsets.items()):
+        subset_origins = selected_origins[subset_indices]
+        subset_ids = [virulence.isolate_ids[int(i)] for i in subset_indices]
+        for offset, (distance_type, full_matrix) in enumerate(distance_inputs.items()):
+            matrix = full_matrix[np.ix_(subset_indices, subset_indices)]
+            seed_offset = 401 + subset_index * 100 + offset * 10
+            permanova_result, permanova_null = permanova_summary(
+                matrix, subset_origins, reps=permutation_reps, seed=seed + seed_offset
+            )
+            permdisp_result, permdisp_null, centroid_distances = permdisp_summary(
+                matrix, subset_origins, reps=permutation_reps, seed=seed + seed_offset + 1
+            )
+            contrast_result, contrast_null = origin_distance_contrast_permutation(
+                matrix, subset_origins, reps=permutation_reps, seed=seed + seed_offset + 2
+            )
+            stem = f"origin_{subset_name}_{distance_type}"
+            np.save(output_dir / "null_distributions" / f"{stem}_permanova.npy", permanova_null)
+            np.save(output_dir / "null_distributions" / f"{stem}_permdisp.npy", permdisp_null)
+            np.save(output_dir / "null_distributions" / f"{stem}_distance_contrast.npy", contrast_null)
+            origin_structure_rows.append({
+                "subset": subset_name,
+                "isolate_count": len(subset_indices),
+                "origin_count": len(np.unique(subset_origins)),
                 "distance_type": distance_type,
                 "permanova_F": permanova_result["pseudo_F"],
                 "permanova_R2": permanova_result["R2"],
@@ -489,39 +555,55 @@ def run_pipeline(
                 "between_minus_within": contrast_result["between_minus_within"],
                 "distance_contrast_p": contrast_result["p_value"],
                 "permutations": permutation_reps,
-            }
-        )
-        for isolate_id, origin, value in zip(
-            virulence.isolate_ids, selected_origins, centroid_distances, strict=True
-        ):
-            origin_dispersion_rows.append(
-                {
+            })
+            for isolate_id, origin, value in zip(subset_ids, subset_origins, centroid_distances, strict=True):
+                origin_dispersion_rows.append({
+                    "subset": subset_name,
                     "distance_type": distance_type,
                     "isolate_id": isolate_id,
                     "origin": origin,
                     "distance_to_origin_centroid": float(value),
-                }
-            )
+                })
     origin_structure_table = pd.DataFrame(origin_structure_rows)
     origin_structure_table.to_csv(output_dir / "tables" / "origin_structure_tests.csv", index=False)
-    pd.DataFrame(origin_dispersion_rows).to_csv(
-        output_dir / "tables" / "origin_distances_to_centroid.csv", index=False
-    )
+    pd.DataFrame(origin_dispersion_rows).to_csv(output_dir / "tables" / "origin_distances_to_centroid.csv", index=False)
 
-    # Prediction benchmark; unrestricted and origin-stratified k=1 permutation tests.
+    # Prediction benchmark. Inferential testing is restricted to k = 1;
+    # k = 3-9 are descriptive sensitivity summaries.
     majority = majority_baseline(virulence.response)
+    summaries = knn_summary(marker_distances_selected[PRIMARY_MARKER_SET], virulence.response, [1, 3, 5, 7, 9])
+    knn_panel_rows: list[dict[str, Any]] = []
+    k1_nulls: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for panel_index, marker_set in enumerate(MARKER_SET_ORDER):
+        observed_value, unrestricted_p, unrestricted_null = knn_permutation_test(
+            marker_distances_selected[marker_set], virulence.response, 1, permutation_reps, seed + 501 + panel_index * 20
+        )
+        _, stratified_p, stratified_null = knn_permutation_test(
+            marker_distances_selected[marker_set], virulence.response, 1, permutation_reps, seed + 502 + panel_index * 20, groups=selected_origins
+        )
+        k1_nulls[marker_set] = (unrestricted_null, stratified_null)
+        np.save(output_dir / "null_distributions" / f"{marker_set}_knn_k1_unrestricted.npy", unrestricted_null)
+        np.save(output_dir / "null_distributions" / f"{marker_set}_knn_k1_origin_stratified.npy", stratified_null)
+        knn_panel_rows.append({
+            "marker_set": marker_set,
+            "display_name": MARKER_SET_LABELS[marker_set],
+            "macro_balanced_accuracy": observed_value,
+            "unrestricted_permutation_p": unrestricted_p,
+            "origin_stratified_permutation_p": stratified_p,
+            "permutations": permutation_reps,
+        })
+    knn_panel_table = pd.DataFrame(knn_panel_rows)
+    knn_panel_table.to_csv(output_dir / "tables" / "nearest_neighbor_panel_sensitivity.csv", index=False)
+    primary_knn = knn_panel_table.set_index("marker_set").loc[PRIMARY_MARKER_SET]
+    k1_observed = float(primary_knn["macro_balanced_accuracy"])
+    k1_p = float(primary_knn["unrestricted_permutation_p"])
+    k1_stratified_p = float(primary_knn["origin_stratified_permutation_p"])
+    unrestricted_null, origin_stratified_null = k1_nulls[PRIMARY_MARKER_SET]
+
     knn_rows: list[dict[str, Any]] = []
-    summaries = knn_summary(marker_distances_selected["reconstructed_1244"], virulence.response, [1, 3, 5, 7, 9])
-    k1_observed, k1_p, k1_null = knn_permutation_test(
-        marker_distances_selected["reconstructed_1244"], virulence.response, 1, permutation_reps, seed + 501
-    )
-    _, k1_stratified_p, k1_stratified_null = knn_permutation_test(
-        marker_distances_selected["reconstructed_1244"], virulence.response, 1, permutation_reps, seed + 502, groups=selected_origins
-    )
-    np.save(output_dir / "null_distributions" / "knn_k1_unrestricted.npy", k1_null)
-    np.save(output_dir / "null_distributions" / "knn_k1_origin_stratified.npy", k1_stratified_null)
     for summary in summaries:
-        row = {
+        knn_rows.append({
+            "marker_set": PRIMARY_MARKER_SET,
             "k": summary["k"],
             "micro_accuracy": summary["micro_accuracy"],
             "macro_balanced_accuracy": summary["macro_balanced_accuracy"],
@@ -531,11 +613,10 @@ def run_pipeline(
             "majority_baseline_exact_profile_accuracy": majority["exact_profile_accuracy"],
             "unrestricted_permutation_p": k1_p if summary["k"] == 1 else np.nan,
             "origin_stratified_permutation_p": k1_stratified_p if summary["k"] == 1 else np.nan,
-        }
-        knn_rows.append(row)
+            "inferential_test": bool(summary["k"] == 1),
+        })
     knn_table = pd.DataFrame(knn_rows)
     knn_table.to_csv(output_dir / "tables" / "nearest_neighbor_prediction.csv", index=False)
-
     per_host_rows: list[dict[str, Any]] = []
     for summary in summaries:
         for host_index, value in zip(summary["polymorphic_host_indices"], summary["per_host_balanced_accuracy"], strict=True):
@@ -545,11 +626,11 @@ def run_pipeline(
     # Filter-continuum sensitivity analysis.
     filter_rows: list[dict[str, Any]] = []
     continuum_distances: dict[int, np.ndarray] = {}
-    primary_full_vector = upper_triangle(marker_distances_full["reconstructed_1244"])
+    primary_full_vector = upper_triangle(marker_distances_full[PRIMARY_MARKER_SET])
     pair_triangle_30 = np.triu_indices(len(virulence.isolate_ids), 1)
     same_pathotype = virulence.pathotypes[pair_triangle_30[0]] == virulence.pathotypes[pair_triangle_30[1]]
     for threshold in FILTER_THRESHOLDS:
-        mask = np.isfinite(hapmap.maf) & (hapmap.maf >= 0.05) & (hapmap.calculated_missing <= threshold)
+        mask = np.isfinite(hapmap.maf) & (hapmap.maf > 0.05) & (hapmap.calculated_missing <= threshold)
         distance, overlap = pairwise_ibs_distance(hapmap.dosage[:, mask])
         continuum_distances[threshold] = distance
         selected = distance[np.ix_(selected_indices, selected_indices)]
@@ -566,15 +647,15 @@ def run_pipeline(
                 "spearman_rho": float(stats.spearmanr(marker_vector, virulence_vector).statistic),
                 "pathotype_between_minus_within": float(marker_vector[~same_pathotype].mean() - marker_vector[same_pathotype].mean()),
                 "origin_permanova_F": permanova_pseudo_f(selected, selected_origins),
-                "distance_pearson_vs_1244": float(stats.pearsonr(primary_full_vector, upper_triangle(distance)).statistic),
-                "distance_spearman_vs_1244": float(stats.spearmanr(primary_full_vector, upper_triangle(distance)).statistic),
+                "distance_pearson_vs_primary_1135": float(stats.pearsonr(primary_full_vector, upper_triangle(distance)).statistic),
+                "distance_spearman_vs_primary_1135": float(stats.spearmanr(primary_full_vector, upper_triangle(distance)).statistic),
             }
         )
     filter_table = pd.DataFrame(filter_rows)
     filter_table.to_csv(output_dir / "tables" / "filter_sensitivity.csv", index=False)
 
     # Retrospective sampling-design audit of the 30 phenotyped isolates.
-    primary_full = marker_distances_full["reconstructed_1244"]
+    primary_full = marker_distances_full[PRIMARY_MARKER_SET]
     sorghum_origins = {"GA", "NC", "PR", "TX"}
     design_eligible_indices = np.flatnonzero(
         metadata["origin"].astype(str).isin(sorghum_origins).to_numpy()
@@ -628,27 +709,17 @@ def run_pipeline(
     panel_table = pd.DataFrame(panel_rows)
     panel_table.to_csv(output_dir / "tables" / "sampling_design_audit.csv", index=False)
 
-    # Candidate isolates for targeted future phenotyping.
-    unselected = np.setdiff1d(np.arange(len(hapmap.sample_ids)), selected_indices)
-    nearest_pos = np.argmin(primary_full[np.ix_(unselected, selected_indices)], axis=1)
-    nearest_distance = np.min(primary_full[np.ix_(unselected, selected_indices)], axis=1)
-    candidate_table = metadata.iloc[unselected].reset_index(drop=True).copy()
-    candidate_table["nearest_phenotyped_isolate"] = [virulence.isolate_ids[position] for position in nearest_pos]
-    candidate_table["nearest_panel_distance"] = nearest_distance
-    candidate_table["coverage_priority_rank"] = candidate_table["nearest_panel_distance"].rank(method="min", ascending=False).astype(int)
-    candidate_table["replication_priority_within_origin"] = (
-        candidate_table.groupby("origin")["nearest_panel_distance"]
-        .rank(method="first", ascending=True)
-        .astype(int)
-    )
-    candidate_table["eligible_for_sorghum_panel_design"] = candidate_table["origin"].isin(["GA", "NC", "PR", "TX"])
-    candidate_table["origin_balanced_replication_shortlist"] = (
-        candidate_table["origin"].isin(["GA", "NC", "PR", "TX"])
-        & (candidate_table["replication_priority_within_origin"] <= 3)
+    # Candidate isolates for targeted future phenotyping. Coverage and
+    # within-origin replication distances are calculated separately.
+    candidate_table = _candidate_isolate_table(
+        metadata=metadata,
+        sample_ids=hapmap.sample_ids,
+        selected_indices=selected_indices,
+        marker_distance=primary_full,
     )
     candidate_table.to_csv(output_dir / "tables" / "unphenotyped_candidate_isolates.csv", index=False)
 
-    # Retrospective isolate-panel optimization. This is not presented as a
+    # Retrospective isolate-panel construction using farthest-first selection. This is not presented as a
     # replacement for biological replication; it quantifies marker-space
     # tradeoffs and generates an auditable augmentation order for future
     # phenotyping.
@@ -678,8 +749,8 @@ def run_pipeline(
     scenario_metrics = pd.DataFrame(
         [
             {"scenario": "Observed 30", **observed_metrics},
-            {"scenario": "Coverage-optimized 30", **optimized_metrics},
-            {"scenario": "Origin-quota-optimized 30", **origin_optimized_metrics},
+            {"scenario": "Best farthest-first 30", **optimized_metrics},
+            {"scenario": "Origin-quota farthest-first 30", **origin_optimized_metrics},
             {"scenario": "Observed + 20", **augmented_50_metrics},
         ]
     )
@@ -687,18 +758,18 @@ def run_pipeline(
     augmentation_order.to_csv(output_dir / "tables" / "panel_augmentation_order.csv", index=False)
     augmentation_metrics.to_csv(output_dir / "tables" / "panel_augmentation_curve.csv", index=False)
     panel_membership_table(
-        design_sample_ids, design_metadata, optimized_design_indices, "Coverage-optimized 30"
-    ).to_csv(output_dir / "tables" / "coverage_optimized_panel_30.csv", index=False)
+        design_sample_ids, design_metadata, optimized_design_indices, "Best farthest-first 30"
+    ).to_csv(output_dir / "tables" / "farthest_first_panel_30.csv", index=False)
     panel_membership_table(
-        design_sample_ids, design_metadata, origin_optimized_design_indices, "Origin-quota-optimized 30"
-    ).to_csv(output_dir / "tables" / "origin_quota_optimized_panel_30.csv", index=False)
+        design_sample_ids, design_metadata, origin_optimized_design_indices, "Origin-quota farthest-first 30"
+    ).to_csv(output_dir / "tables" / "origin_quota_farthest_first_panel_30.csv", index=False)
 
     # Per-isolate nearest-panel distances for observed and optimized scenarios.
     nearest_rows: list[dict[str, Any]] = []
     for scenario, panel in [
         ("Observed 30", list(design_selected_indices)),
-        ("Coverage-optimized 30", optimized_design_indices),
-        ("Origin-quota-optimized 30", origin_optimized_design_indices),
+        ("Best farthest-first 30", optimized_design_indices),
+        ("Origin-quota farthest-first 30", origin_optimized_design_indices),
         ("Observed + 20", augmented_design_indices),
     ]:
         panel_array = np.asarray(panel, dtype=int)
@@ -758,15 +829,17 @@ def run_pipeline(
     )
     audit_table.to_csv(output_dir / "tables" / "dataset_audit.csv", index=False)
 
-
-    # Machine-readable and plain-text summaries.
-    primary_corr = concordance.set_index("marker_set").loc["reconstructed_1244"]
-    primary_sep = pathotype_table.set_index("marker_set").loc["reconstructed_1244"]
-    primary_mgc = mgc_table.set_index("marker_set").loc["reconstructed_1244"]
-    marker_origin = origin_structure_table.set_index("distance_type").loc["marker_1244"]
-    vir_origin = origin_structure_table.set_index("distance_type").loc["virulence"]
+    primary_corr = concordance.set_index("marker_set").loc[PRIMARY_MARKER_SET]
+    primary_sep = pathotype_table.set_index("marker_set").loc[PRIMARY_MARKER_SET]
+    primary_mgc = mgc_table.set_index("marker_set").loc[PRIMARY_MARKER_SET]
+    origin_full = origin_structure_table.loc[origin_structure_table["subset"] == "all_30"].set_index("distance_type")
+    origin_sensitivity = origin_structure_table.loc[origin_structure_table["subset"] == "exclude_NC_28"].set_index("distance_type")
+    marker_origin = origin_full.loc["marker_primary_1135"]
+    vir_origin = origin_full.loc["virulence"]
+    marker_origin_sensitivity = origin_sensitivity.loc["marker_primary_1135"]
+    vir_origin_sensitivity = origin_sensitivity.loc["virulence"]
     summary: dict[str, Any] = {
-        "pipeline_version": "1.0.0",
+        "pipeline_version": "1.1.0",
         "mode": mode,
         "seed": seed,
         "inputs": {
@@ -774,7 +847,7 @@ def run_pipeline(
             "hapmap_sha256": _sha256(hapmap_path),
             "virulence": str(virulence_path.resolve()),
             "virulence_sha256": _sha256(virulence_path),
-            "validation_panel_400": str(Path(validation_panel_path).resolve()) if validation_panel_path else None,
+            "validation_panel": str(Path(validation_panel_path).resolve()) if validation_panel_path else None,
         },
         "dataset": {
             "prefilter_markers": len(hapmap.markers),
@@ -784,63 +857,55 @@ def run_pipeline(
             "pathotypes": int(pd.Series(virulence.pathotypes).nunique()),
         },
         "primary_marker_set": {
-            "name": "reconstructed_1244",
-            "marker_count": 1244,
-            "filter": "MAF >= 0.05 and no more than 15 missing genotype calls",
-            "archived_final_export_compared": False,
+            "name": PRIMARY_MARKER_SET,
+            "marker_count": 1135,
+            "filter": "MAF > 0.05 and fewer than 10% missing genotype calls",
+            "reported_count_sensitivity_panel": REPORTED_COUNT_MARKER_SET,
         },
         "primary_results": {
-            "pearson_r": primary_corr["pearson_r"],
-            "pearson_p": primary_corr["pearson_p"],
-            "spearman_rho": primary_corr["spearman_rho"],
-            "spearman_p": primary_corr["spearman_p"],
-            "pathotype_within_mean": primary_sep["within_mean"],
-            "pathotype_between_mean": primary_sep["between_mean"],
-            "pathotype_difference": primary_sep["between_minus_within"],
-            "pathotype_p": primary_sep["p_value"],
-            "mgc_statistic": primary_mgc["statistic"],
-            "mgc_p": primary_mgc["p_value"],
-            "marker_origin_permanova_F": marker_origin["permanova_F"],
-            "marker_origin_permanova_R2": marker_origin["permanova_R2"],
-            "marker_origin_permanova_p": marker_origin["permanova_p"],
-            "marker_origin_permdisp_F": marker_origin["permdisp_F"],
-            "marker_origin_permdisp_p": marker_origin["permdisp_p"],
-            "marker_origin_between_minus_within": marker_origin["between_minus_within"],
-            "marker_origin_distance_contrast_p": marker_origin["distance_contrast_p"],
-            "virulence_origin_permanova_F": vir_origin["permanova_F"],
-            "virulence_origin_permanova_R2": vir_origin["permanova_R2"],
-            "virulence_origin_permanova_p": vir_origin["permanova_p"],
-            "virulence_origin_permdisp_F": vir_origin["permdisp_F"],
-            "virulence_origin_permdisp_p": vir_origin["permdisp_p"],
-            "virulence_origin_between_minus_within": vir_origin["between_minus_within"],
-            "virulence_origin_distance_contrast_p": vir_origin["distance_contrast_p"],
-            "knn_k1_balanced_accuracy": k1_observed,
-            "knn_k1_unrestricted_p": k1_p,
+            "pearson_r": primary_corr["pearson_r"], "pearson_p": primary_corr["pearson_p"],
+            "spearman_rho": primary_corr["spearman_rho"], "spearman_p": primary_corr["spearman_p"],
+            "pathotype_within_mean": primary_sep["within_mean"], "pathotype_between_mean": primary_sep["between_mean"],
+            "pathotype_difference": primary_sep["between_minus_within"], "pathotype_p": primary_sep["p_value"],
+            "mgc_statistic": primary_mgc["statistic"], "mgc_p": primary_mgc["p_value"],
+            "marker_origin_permanova_F": marker_origin["permanova_F"], "marker_origin_permanova_R2": marker_origin["permanova_R2"],
+            "marker_origin_permanova_p": marker_origin["permanova_p"], "marker_origin_permdisp_p": marker_origin["permdisp_p"],
+            "virulence_origin_permanova_F": vir_origin["permanova_F"], "virulence_origin_permanova_R2": vir_origin["permanova_R2"],
+            "virulence_origin_permanova_p": vir_origin["permanova_p"], "virulence_origin_permdisp_p": vir_origin["permdisp_p"],
+            "knn_k1_balanced_accuracy": k1_observed, "knn_k1_unrestricted_p": k1_p,
             "knn_k1_origin_stratified_p": k1_stratified_p,
         },
-        "validation_panel_400_summary": validation_summary,
+        "origin_sensitivity_excluding_NC": {
+            "marker_permanova_F": marker_origin_sensitivity["permanova_F"],
+            "marker_permanova_R2": marker_origin_sensitivity["permanova_R2"],
+            "marker_permanova_p": marker_origin_sensitivity["permanova_p"],
+            "marker_permdisp_p": marker_origin_sensitivity["permdisp_p"],
+            "virulence_permanova_F": vir_origin_sensitivity["permanova_F"],
+            "virulence_permanova_R2": vir_origin_sensitivity["permanova_R2"],
+            "virulence_permanova_p": vir_origin_sensitivity["permanova_p"],
+            "virulence_permdisp_p": vir_origin_sensitivity["permdisp_p"],
+        },
+        "validation_panel_validation": validation_summary,
         "sampling_audit": panel_table.to_dict(orient="records"),
-        "panel_optimization": {
+        "panel_construction": {
             "scenario_metrics": scenario_metrics.to_dict(orient="records"),
             "first_20_augmentation_isolates": augmentation_order["isolate_id"].head(20).tolist(),
         },
     }
-    (output_dir / "analysis_summary.json").write_text(
-        json.dumps(summary, indent=2, default=_json_default), encoding="utf-8"
-    )
+    (output_dir / "analysis_summary.json").write_text(json.dumps(summary, indent=2, default=_json_default), encoding="utf-8")
 
     text = f"""C. sublineola SNP-virulence analysis summary
 ===========================================
 
-Input marker table: {len(hapmap.markers):,} coordinate-resolved HapMap markers across {len(hapmap.sample_ids)} isolates
-Primary marker set: reconstructed 1,244-marker panel
-Sensitivity sets: 1,135 markers (literal <10% missing) and 400 markers (low-missingness subset)
-Virulence panel: {len(virulence.isolate_ids)} isolates × {len(virulence.host_names)} differentials; {int(pd.Series(virulence.pathotypes).nunique())} pathotypes
+Input marker table: {len(hapmap.markers):,} HapMap markers across {len(hapmap.sample_ids)} isolates
+Primary marker set: 1,135 markers (MAF > 0.05 and <10% missing genotype calls)
+Sensitivity sets: 1,244 markers (reported-count reconstruction) and 400 markers (low-missingness validation panel)
+Virulence panel: {len(virulence.isolate_ids)} isolates x {len(virulence.host_names)} differentials; {int(pd.Series(virulence.pathotypes).nunique())} pathotypes
 
 Primary global concordance
 - Pearson r = {primary_corr['pearson_r']:.4f}; permutation P = {primary_corr['pearson_p']:.4f}
 - Spearman rho = {primary_corr['spearman_rho']:.4f}; permutation P = {primary_corr['spearman_p']:.4f}
-- MGC statistic = {primary_mgc['statistic']:.4f}; permutation P = {primary_mgc['p_value']:.4f}
+- Exploratory MGC statistic = {primary_mgc['statistic']:.4f}; permutation P = {primary_mgc['p_value']:.4f}
 
 Pathotype separation
 - Within-pathotype mean IBS distance = {primary_sep['within_mean']:.4f} (n = {int(primary_sep['within_pairs'])} pairs)
@@ -848,25 +913,19 @@ Pathotype separation
 - Difference = {primary_sep['between_minus_within']:.4f}; permutation P = {primary_sep['p_value']:.4f}
 
 Geographic structure
-- Marker distance: PERMANOVA pseudo-F = {marker_origin['permanova_F']:.4f}, R2 = {marker_origin['permanova_R2']:.4f}, P = {marker_origin['permanova_p']:.5f}; PERMDISP P = {marker_origin['permdisp_p']:.5f}
-- Marker between-origin minus within-origin distance = {marker_origin['between_minus_within']:.4f}; permutation P = {marker_origin['distance_contrast_p']:.5f}
-- Virulence distance: PERMANOVA pseudo-F = {vir_origin['permanova_F']:.4f}, R2 = {vir_origin['permanova_R2']:.4f}, P = {vir_origin['permanova_p']:.4f}; PERMDISP P = {vir_origin['permdisp_p']:.4f}
-- Virulence between-origin minus within-origin distance = {vir_origin['between_minus_within']:.4f}; permutation P = {vir_origin['distance_contrast_p']:.4f}
+- Marker PERMANOVA P = {marker_origin['permanova_p']:.5f}; PERMDISP P = {marker_origin['permdisp_p']:.5f}
+- Virulence PERMANOVA P = {vir_origin['permanova_p']:.4f}; PERMDISP P = {vir_origin['permdisp_p']:.4f}
+- Excluding NC: marker PERMANOVA P = {marker_origin_sensitivity['permanova_p']:.5f}; virulence PERMANOVA P = {vir_origin_sensitivity['permanova_p']:.4f}
 
-Nearest-neighbor prediction
-- k=1 macro balanced accuracy = {k1_observed:.4f}
+Nearest-neighbour prediction
+- k = 1 macro balanced accuracy = {k1_observed:.4f}
 - Unrestricted permutation P = {k1_p:.4f}
 - Origin-stratified permutation P = {k1_stratified_p:.4f}
 
-Retrospective panel design
-- Observed 30-isolate panel: maximum nearest-panel gap = {observed_metrics['max_unselected_nearest_distance']:.4f}
-- Coverage-optimized 30-isolate panel: maximum gap = {optimized_metrics['max_unselected_nearest_distance']:.4f}
-- Observed panel plus 20 farthest-first additions: maximum gap = {augmented_50_metrics['max_unselected_nearest_distance']:.4f}
-
-Marker reconstruction
-- Filter: MAF >= 0.05 and no more than 15 missing genotype calls
-- Markers retained: 1,244
-- Archived final 1,244-marker export comparison: not performed
+Retrospective panel construction
+- Observed 30-isolate panel maximum nearest-panel gap = {observed_metrics['max_unselected_nearest_distance']:.4f}
+- Best farthest-first 30-isolate panel maximum gap = {optimized_metrics['max_unselected_nearest_distance']:.4f}
+- Observed panel plus 20 farthest-first additions maximum gap = {augmented_50_metrics['max_unselected_nearest_distance']:.4f}
 """
     (output_dir / "RUN_SUMMARY.txt").write_text(text, encoding="utf-8")
 
