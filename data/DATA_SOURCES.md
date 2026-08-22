@@ -10,11 +10,6 @@
 
 ## Marker genotypes
 
-The analysis requires an author-held HapMap genotype table for 140 isolates. The public repository does not redistribute genotype calls.
+The analysis requires the publication supplement `C_sublineola_140_isolates_7398_source_markers.hmp.txt`. An optional exact-recovery check uses `C_sublineola_140_isolates_400_low_missing_validation.hmp.txt`.
 
-Recommended publication-facing filenames are:
-
-- `C_sublineola_140_isolates_7398_markers.hmp.txt` for the source HapMap table
-- `C_sublineola_140_isolates_400_low_missing_markers.hmp.txt` for the optional validation panel
-
-The optional validation panel is used only to confirm exact recovery of the 400-marker low-missingness subset from the source HapMap table.
+The source export contains 7,398 marker rows and one trailing non-marker summary row. The pipeline identifies and removes that summary row during input validation.

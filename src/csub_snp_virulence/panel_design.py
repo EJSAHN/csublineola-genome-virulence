@@ -157,7 +157,7 @@ def optimize_farthest_first_panel(
                 best_panel = panel
                 best_metrics = metrics
     if best_panel is None or best_metrics is None:
-        raise RuntimeError("Panel optimization failed")
+        raise RuntimeError("Farthest-first panel construction failed")
     return best_panel, best_metrics
 
 

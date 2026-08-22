@@ -5,14 +5,15 @@ Reproducible analysis of RAD-seq marker relatedness, geographic structure, virul
 ## Analyses
 
 - validation and filtering of a 7,398-marker HapMap table
-- reconstruction of 1,244-, 1,135-, and 400-marker panels
+- a primary 1,135-marker panel based on MAF > 0.05 and <10% missing calls
+- 1,244-marker reported-count and 400-marker low-missingness sensitivity panels
 - direct allele-sharing (IBS) distances
 - Pearson and Spearman matrix-concordance tests
 - pathotype-separation permutation tests
-- multiscale graph correlation
-- PERMANOVA, PERMDISP, and within-origin versus between-origin contrasts
-- nearest-neighbor prediction with unrestricted and origin-stratified null models
-- isolate-panel coverage and augmentation analyses
+- exploratory multiscale graph correlation
+- PERMANOVA, PERMDISP, and NC-exclusion sensitivity analyses
+- nearest-neighbour prediction with unrestricted and origin-stratified null models
+- isolate-panel coverage, farthest-first augmentation, and within-origin replication candidates
 
 ## Installation
 
@@ -31,18 +32,8 @@ python -m pip install .
 
 ```bash
 csub-snp-virulence \
-  --hapmap /path/to/C_sublineola_140_isolates_7398_markers.hmp.txt \
-  --output /path/to/results \
-  --mode full \
-  --seed 1729
-```
-
-An optional 400-marker validation panel can be supplied in HapMap format:
-
-```bash
-csub-snp-virulence \
-  --hapmap /path/to/C_sublineola_140_isolates_7398_markers.hmp.txt \
-  --validation-panel /path/to/C_sublineola_140_isolates_400_low_missing_markers.hmp.txt \
+  --hapmap /path/to/C_sublineola_140_isolates_7398_source_markers.hmp.txt \
+  --validation-panel /path/to/C_sublineola_140_isolates_400_low_missing_validation.hmp.txt \
   --output /path/to/results \
   --mode full \
   --seed 1729
@@ -52,13 +43,15 @@ csub-snp-virulence \
 
 ## Inputs
 
-The public 30-isolate by 18-host virulence matrix and the 140-isolate metadata table are included under `data/`. Genotype files are not bundled with this repository.
+The public 30-isolate by 18-host virulence matrix and the 140-isolate metadata table are included under `data/`. Genotype files are not bundled with this repository. The source HapMap export contains 7,398 marker rows and one trailing non-marker summary row; the pipeline identifies and removes the summary row during input validation.
 
-The primary genotype input is a HapMap table containing marker identifiers, scaffold positions, alleles, missing-call counts, and isolate genotype calls. The optional validation panel is used only to verify exact recovery of the 400-marker low-missingness subset.
+## Candidate-isolate outputs
+
+The candidate table keeps two objectives separate. Marker-space coverage is based on distance to the nearest phenotyped isolate across the full panel. Replication-oriented ranking is based on distance to the nearest phenotyped isolate within the same geographic origin.
 
 ## Outputs
 
-The pipeline writes CSV tables, distance matrices, filtered HapMap files, permutation distributions, software versions, execution logs, and SHA-256 checksums. Plotting code is not included.
+The pipeline writes CSV tables, distance matrices, filtered HapMap files, permutation distributions, software versions, execution logs, and SHA-256 checksums. Plotting and manuscript-generation code are not included.
 
 ## Data source
 

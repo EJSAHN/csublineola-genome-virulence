@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csublineola-snp-virulence"
-version = "1.0.0"
-description = "Reproducible analysis of RAD-seq marker relatedness, geographic structure, virulence profiles, and isolate-panel design in Colletotrichum sublineola"
+version = "1.1.0"
+description = "Reproducible direct-HapMap analysis of SNP relatedness, virulence profiles, and isolate-panel design in Colletotrichum sublineola"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -22,6 +22,3 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[project.urls]
-Repository = "https://github.com/EJSAHN/csublineola-genome-virulence"
