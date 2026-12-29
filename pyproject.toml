@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csublineola-snp-virulence"
-version = "1.1.0"
-description = "Reproducible direct-HapMap analysis of SNP relatedness, virulence profiles, and isolate-panel design in Colletotrichum sublineola"
+version = "2.0.0"
+description = "Reproducible haploid-audited direct-HapMap analysis of RAD-seq marker relatedness, 140-isolate geographic structure, virulence concordance, and isolate-panel design in Colletotrichum sublineola"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "numpy>=1.26,<3",
-  "pandas>=2.1,<3",
-  "scipy>=1.12,<2",
+  "numpy>=1.26",
+  "pandas>=2.1",
+  "scipy>=1.12",
 ]
 
 [project.scripts]

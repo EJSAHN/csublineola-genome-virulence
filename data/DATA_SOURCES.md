@@ -1,19 +1,14 @@
-# Data sources
+# Data sources and provenance
 
-## Virulence matrix
+## Virulence matrix (`Prom_Anthracnose_Diversity_Data_2024.csv`)
+Published 30-isolate x 18-differential binary resistant/susceptible (R/S) reactions and pathotype assignments from:
+- Prom LK, Ahn EJS, Perumal R, Cuevas HE, Rooney WL, Isakeit TS, Magill CW (2024a). *Journal of Fungi* 10(1):3. DOI: `10.3390/jof10010003`.
+- Prom LK et al. (2024b). USDA Ag Data Commons, version 1. DOI: `10.15482/USDA.ADC/25988122.v1`.
 
-`Prom_Anthracnose_Diversity_Data_2024.csv` contains the 30-isolate by 18-host resistant/susceptible matrix and pathotype assignments associated with Prom et al. (2024).
+All 540 R/S cells and 30 pathotype assignments match Prom et al. (2024a) Table 4 verbatim. The differential column `QL3 (IND)` preserves the published Table 4 and Results Section 3.2 label; discrepancies with Prom et al. (2024a) Methods (`RTx430`) and Table 1/catalog metadata (`BTx430`) are documented in the manuscript without silent relabelling.
 
-- Article DOI: `10.3390/jof10010003`
-- USDA Ag Data Commons DOI: `10.15482/USDA.ADC/25988122.v1`
-- License: CC BY 4.0
+## Isolate metadata (`isolate_metadata_140.csv`)
+140-isolate collection metadata harmonised from Prom et al. (2024a) Table 2 and Methods Section 2.2, explicitly separating `geographic_origin` (`GA = 28`, `NC = 6`, `PR = 87`, `TX = 19`) from `source_host` (`Sorghum = 138`, `Johnsongrass = 2`; `JG-1` and `JG-2` originated from Johnsongrass in Corpus Christi, Texas) while retaining `collection_group_legacy` for full backward traceability.
 
-## Isolate metadata
-
-`isolate_metadata_140.csv` contains isolate origin, collection site, and collection year. The FSP isolate assignments were transcribed from Table 2 of Prom et al. (2024). Site labels are standardized to short names; `Pioneer` denotes the Pioneer Seeds field in Georgia. The locations of JG-1 and JG-2 (Johnsongrass isolates from Corpus Christi, Texas) are from Methods section 2.2; their collection year was not reported and remains blank.
-
-## Marker genotypes
-
-The analysis requires the publication supplement `C_sublineola_140_isolates_7398_source_markers.hmp.txt`. An optional exact-recovery check uses `C_sublineola_140_isolates_400_low_missing_validation.hmp.txt`.
-
-The source export contains 7,398 marker rows and one trailing non-marker summary row. The pipeline identifies and removes that summary row during input validation.
+## Genotype matrices
+The 7,398-marker source HapMap table and derived panels are provided in Supplementary Data S2 with the manuscript submission. Pass the path to `S2_7398_source.hmp.txt` (and optionally the 400-marker validation panel) via CLI flags.

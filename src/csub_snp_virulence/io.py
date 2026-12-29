@@ -1,3 +1,4 @@
+"""Input parsing, genotype symbol auditing, and haploid panel filtering."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,13 +15,14 @@ HAPMAP_META_COLUMNS = [
 
 
 @dataclass(frozen=True)
-class HapMapData:
+class AuditedHapMap:
     markers: pd.DataFrame
     sample_ids: list[str]
+    haploid: np.ndarray
     dosage: np.ndarray
-    recorded_missing: np.ndarray
-    calculated_missing: np.ndarray
-    maf: np.ndarray
+    locus_qc: pd.DataFrame
+    mixed_ab_order: int
+    mixed_ba_order: int
 
 
 @dataclass(frozen=True)
@@ -32,148 +34,179 @@ class VirulenceData:
     pathotypes: np.ndarray
 
 
-def _clean_text(value: object) -> str:
-    if value is None or (isinstance(value, float) and np.isnan(value)):
-        return ""
-    return str(value).strip()
-
-
-def read_hapmap(path: str | Path) -> HapMapData:
+def read_and_audit_hapmap(path: str | Path) -> AuditedHapMap:
+    """Read a HapMap table, strip any trailing non-marker summary row, verify NN counts,
+    and parse both strict haploid (0/1, mixed=NaN) and legacy diploid (0/1/2) arrays.
+    """
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"HapMap file not found: {path}")
 
-    frame = pd.read_csv(path, sep="\t", dtype=str, low_memory=False)
-    missing_columns = [c for c in HAPMAP_META_COLUMNS if c not in frame.columns]
-    if missing_columns:
-        raise ValueError(f"HapMap file is missing metadata columns: {missing_columns}")
-    if "No. of NN" not in frame.columns:
-        raise ValueError("HapMap file must contain the 'No. of NN' column.")
+    df = pd.read_csv(path, sep="\t", dtype=str, low_memory=False)
+    missing_cols = [c for c in HAPMAP_META_COLUMNS if c not in df.columns]
+    if missing_cols:
+        raise ValueError(f"HapMap missing required metadata columns: {missing_cols}")
+    if "No. of NN" not in df.columns:
+        raise ValueError("HapMap missing 'No. of NN' QC column.")
 
-    # Historical file contains one non-marker summary row at the end.
-    frame = frame.loc[frame["rs"].notna() & frame["pos"].notna()].copy().reset_index(drop=True)
-    frame["pos"] = pd.to_numeric(frame["pos"], errors="raise").astype(int)
-    frame["No. of NN"] = pd.to_numeric(frame["No. of NN"], errors="raise").astype(int)
+    df = df.loc[df["rs"].notna() & df["pos"].notna()].copy().reset_index(drop=True)
+    df["pos"] = pd.to_numeric(df["pos"], errors="raise").astype(int)
+    df["No. of NN"] = pd.to_numeric(df["No. of NN"], errors="raise").astype(int)
 
-    start = frame.columns.get_loc("QCcode") + 1
-    stop = frame.columns.get_loc("No. of NN")
-    sample_ids = list(frame.columns[start:stop])
-    if len(sample_ids) != len(set(sample_ids)):
-        raise ValueError("Duplicate sample columns were found in the HapMap file.")
-    if not sample_ids:
-        raise ValueError("No sample genotype columns were detected.")
+    start = df.columns.get_loc("QCcode") + 1
+    stop = df.columns.get_loc("No. of NN")
+    sample_ids = list(df.columns[start:stop])
+    if len(sample_ids) != len(set(sample_ids)) or not sample_ids:
+        raise ValueError("Invalid or duplicate sample columns in HapMap.")
 
-    n_markers = len(frame)
-    n_samples = len(sample_ids)
-    dosage = np.full((n_samples, n_markers), np.nan, dtype=np.float32)
-    calculated_missing = np.zeros(n_markers, dtype=np.int16)
-    maf = np.full(n_markers, np.nan, dtype=np.float64)
-    genotype_matrix = frame[sample_ids].to_numpy(dtype=object)
+    calls = df[sample_ids].to_numpy(dtype=object)
+    n_loci, n_samp = calls.shape
+    dosage = np.full((n_samp, n_loci), np.nan, dtype=np.float64)
+    haploid = np.full((n_samp, n_loci), np.nan, dtype=np.float64)
 
-    for marker_index, (allele_text, calls) in enumerate(
-        zip(frame["alleles"].astype(str), genotype_matrix, strict=True)
-    ):
-        alleles = allele_text.upper().split("/")
-        if len(alleles) != 2 or any(len(a) != 1 for a in alleles):
-            calculated_missing[marker_index] = n_samples
-            continue
-        ref, alt = alleles
-        observed_dosages: list[int] = []
-        for sample_index, raw_call in enumerate(calls):
-            call = _clean_text(raw_call).upper()
-            if len(call) != 2 or "N" in call or any(base not in (ref, alt) for base in call):
-                calculated_missing[marker_index] += 1
-                continue
-            alt_dosage = int(call[0] == alt) + int(call[1] == alt)
-            dosage[sample_index, marker_index] = alt_dosage
-            observed_dosages.append(alt_dosage)
-        if observed_dosages:
-            alternate_frequency = float(np.sum(observed_dosages)) / (2.0 * len(observed_dosages))
-            maf[marker_index] = min(alternate_frequency, 1.0 - alternate_frequency)
+    n_hom = np.zeros(n_loci, dtype=np.int32)
+    n_mix = np.zeros(n_loci, dtype=np.int32)
+    n_nn = np.zeros(n_loci, dtype=np.int32)
+    n_inv = np.zeros(n_loci, dtype=np.int32)
+    hap_n0 = np.zeros(n_loci, dtype=np.int32)
+    hap_n1 = np.zeros(n_loci, dtype=np.int32)
+    legacy_maf = np.full(n_loci, np.nan, dtype=np.float64)
+    hap_maf = np.full(n_loci, np.nan, dtype=np.float64)
+    n_ab = 0
+    n_ba = 0
 
-    recorded_missing = frame["No. of NN"].to_numpy(dtype=np.int16)
-    if not np.array_equal(recorded_missing, calculated_missing):
-        mismatch = np.flatnonzero(recorded_missing != calculated_missing)
-        examples = frame.loc[mismatch[:5], "rs"].tolist()
-        raise ValueError(
-            "Recorded and calculated missing-call counts differ for "
-            f"{len(mismatch)} markers; examples: {examples}"
-        )
+    for m, (allele_str, row) in enumerate(zip(df["alleles"].astype(str), calls, strict=True)):
+        parts = allele_str.upper().split("/")
+        if len(parts) != 2 or any(len(p) != 1 for p in parts):
+            raise ValueError(f"Unsupported allele definition at locus {df['rs'].iloc[m]}: {allele_str}")
+        a, b = parts
+        aa, bb, ab, ba = a + a, b + b, a + b, b + a
+        c0 = c1 = cmix = cnn = cinv = 0
+        for s_idx, raw in enumerate(row):
+            c = "" if raw is None else str(raw).strip().upper()
+            if c == "NN":
+                cnn += 1
+            elif c == aa:
+                dosage[s_idx, m] = 0.0
+                haploid[s_idx, m] = 0.0
+                c0 += 1
+            elif c == bb:
+                dosage[s_idx, m] = 2.0
+                haploid[s_idx, m] = 1.0
+                c1 += 1
+            elif c == ab:
+                dosage[s_idx, m] = 1.0
+                cmix += 1
+                n_ab += 1
+            elif c == ba:
+                dosage[s_idx, m] = 1.0
+                cmix += 1
+                n_ba += 1
+            else:
+                cinv += 1
+        n_hom[m] = c0 + c1
+        n_mix[m] = cmix
+        n_nn[m] = cnn
+        n_inv[m] = cinv
+        hap_n0[m] = c0
+        hap_n1[m] = c1
+        if (c0 + c1 + cmix) > 0:
+            p_alt = (2 * c1 + cmix) / (2.0 * (c0 + c1 + cmix))
+            legacy_maf[m] = min(p_alt, 1.0 - p_alt)
+        if (c0 + c1) > 0:
+            p_hap = c1 / float(c0 + c1)
+            hap_maf[m] = min(p_hap, 1.0 - p_hap)
 
-    frame["calculated_missing_calls"] = calculated_missing
-    frame["missing_fraction"] = calculated_missing / n_samples
-    frame["calculated_maf"] = maf
+    if int(n_inv.sum()) > 0:
+        raise ValueError(f"Encountered {int(n_inv.sum())} invalid genotype symbols; refusing silent conversion.")
+    if not np.array_equal(n_nn, df["No. of NN"].to_numpy()):
+        raise ValueError("Recorded 'No. of NN' column does not match independently counted NN calls.")
 
-    return HapMapData(
-        markers=frame,
+    locus_qc = pd.DataFrame({
+        "marker_id": df["rs"].values,
+        "scaffold": df["chrom"].values,
+        "position": df["pos"].values,
+        "alleles": df["alleles"].values,
+        "n_hom": n_hom,
+        "n_mix": n_mix,
+        "n_nn": n_nn,
+        "n_called_legacy": n_hom + n_mix,
+        "nn_frac": n_nn / float(n_samp),
+        "mixed_frac_all": n_mix / float(n_samp),
+        "mixed_frac_called": np.where((n_hom + n_mix) > 0, n_mix / (n_hom + n_mix), np.nan),
+        "postmask_missing_count": n_nn + n_mix,
+        "postmask_missing_frac": (n_nn + n_mix) / float(n_samp),
+        "legacy_maf": legacy_maf,
+        "haploid_n0": hap_n0,
+        "haploid_n1": hap_n1,
+        "haploid_maf": hap_maf,
+        "haploid_maf_gt_005": (np.minimum(hap_n0, hap_n1) * 20 > (hap_n0 + hap_n1)),
+    })
+
+    return AuditedHapMap(
+        markers=df,
         sample_ids=sample_ids,
+        haploid=haploid,
         dosage=dosage,
-        recorded_missing=recorded_missing,
-        calculated_missing=calculated_missing,
-        maf=maf,
+        locus_qc=locus_qc,
+        mixed_ab_order=n_ab,
+        mixed_ba_order=n_ba,
     )
 
 
+def thin_radtags(locus_qc: pd.DataFrame, mask: np.ndarray, window_bp: int = 120) -> np.ndarray:
+    """Retain one SNP per <=window_bp cluster on each scaffold (lowest post-mask missingness)."""
+    idx_all = np.flatnonzero(mask)
+    sub = locus_qc.iloc[idx_all].copy()
+    sub["orig_idx"] = idx_all
+    sub = sub.sort_values(["scaffold", "position"]).reset_index(drop=True)
+    kept = []
+    for _, grp in sub.groupby("scaffold", sort=False):
+        rows = grp.to_dict("records")
+        cluster: list[dict] = []
+        start_pos = None
+        for r in rows:
+            if start_pos is None:
+                cluster = [r]
+                start_pos = r["position"]
+            elif r["position"] - start_pos <= window_bp:
+                cluster.append(r)
+            else:
+                best = min(cluster, key=lambda x: (x["postmask_missing_count"], x["mixed_frac_called"], x["position"]))
+                kept.append(best["orig_idx"])
+                cluster = [r]
+                start_pos = r["position"]
+        if cluster:
+            best = min(cluster, key=lambda x: (x["postmask_missing_count"], x["mixed_frac_called"], x["position"]))
+            kept.append(best["orig_idx"])
+    out = np.zeros(len(locus_qc), dtype=bool)
+    out[kept] = True
+    return out
+
+
 def read_virulence(path: str | Path) -> VirulenceData:
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Virulence file not found: {path}")
     frame = pd.read_csv(path)
     required = {"isolate_id", "pathotype"}
     if not required.issubset(frame.columns):
-        raise ValueError(f"Virulence file must contain columns {sorted(required)}")
-    host_names = [c for c in frame.columns if c not in required]
-    if not host_names:
-        raise ValueError("No host differential columns were found.")
-    normalized = frame[host_names].apply(lambda column: column.astype(str).str.strip().str.upper().map({"R": 0, "S": 1}))
-    if normalized.isna().any().any():
-        bad = sorted(set(frame[host_names].stack().astype(str)) - {"R", "S", "r", "s"})
-        raise ValueError(f"Virulence matrix contains unsupported values: {bad}")
-    response = normalized.astype(np.int8).to_numpy()
+        raise ValueError(f"Virulence table must contain columns {sorted(required)}")
+    hosts = [c for c in frame.columns if c not in required]
+    norm = frame[hosts].apply(lambda col: col.astype(str).str.strip().str.upper().map({"R": 0, "S": 1}))
+    if norm.isna().any().any():
+        raise ValueError("Virulence table contains values outside {R, S}.")
     return VirulenceData(
         frame=frame,
         isolate_ids=frame["isolate_id"].astype(str).tolist(),
-        host_names=host_names,
-        response=response,
+        host_names=hosts,
+        response=norm.to_numpy(dtype=np.int8),
         pathotypes=frame["pathotype"].to_numpy(),
     )
 
 
 def read_isolate_metadata(path: str | Path, expected_ids: Iterable[str]) -> pd.DataFrame:
-    path = Path(path)
-    frame = pd.read_csv(path, dtype={"isolate_id": str, "origin": str, "site": str})
+    frame = pd.read_csv(path, dtype={"isolate_id": str, "geographic_origin": str, "source_host": str, "site": str})
     expected = list(expected_ids)
     if frame["isolate_id"].duplicated().any():
-        raise ValueError("Isolate metadata contains duplicate isolate IDs.")
-    missing = sorted(set(expected) - set(frame["isolate_id"]))
-    extra = sorted(set(frame["isolate_id"]) - set(expected))
-    if missing or extra:
-        raise ValueError(f"Isolate metadata mismatch. Missing={missing}; extra={extra}")
+        raise ValueError("Duplicate isolate IDs in metadata.")
+    if set(frame["isolate_id"]) != set(expected):
+        raise ValueError("Isolate metadata IDs do not match HapMap sample IDs.")
     return frame.set_index("isolate_id").loc[expected].reset_index()
-
-
-
-
-def read_validation_panel(path: str | Path) -> HapMapData:
-    """Read a standardised low-missingness validation panel in HapMap format."""
-    panel = read_hapmap(path)
-    if len(panel.markers) != 400:
-        raise ValueError(f"Validation panel contains {len(panel.markers)} markers; expected 400.")
-    return panel
-
-
-def locate_hapmap(explicit_path: str | Path | None, search_dir: str | Path | None = None) -> Path:
-    if explicit_path:
-        path = Path(explicit_path).expanduser().resolve()
-        if not path.exists():
-            raise FileNotFoundError(f"HapMap file not found: {path}")
-        return path
-    if search_dir is None:
-        raise FileNotFoundError("Pass --hapmap with the source HapMap file.")
-    search_dir = Path(search_dir).expanduser().resolve()
-    candidates = sorted(search_dir.glob("*.hmp.txt"))
-    if len(candidates) == 1:
-        return candidates[0]
-    if not candidates:
-        raise FileNotFoundError("No HapMap input was found; pass --hapmap explicitly.")
-    raise RuntimeError(f"Multiple HapMap candidates found: {[str(p) for p in candidates]}")
